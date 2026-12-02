@@ -5,7 +5,8 @@
 //     lijst of met BEWAKING_AAN ongelijk aan 1 gebeurt er niets (Review V14): een wekelijkse update vanaf main zet de
 //     bewaking dus nooit vanzelf aan.
 //  2. Per site, uitgelogd, zonder cookies, met een user-agent die ons noemt (Juridisch BW1, BW3): GET homepage, hooguit
-//     3 eigen stylesheets en de inlogpagina. Tijdslimiet 5 s per verzoek, 15 s per site, 240 s per ronde (V4),
+//     3 eigen stylesheets en de inlogpagina. Tijdslimiet 5 s per verzoek, 15 s per site, 240 s per ronde (V4); een
+//     verzoek start alleen met de volle 5 s, anders 'budget' (684, Review V1),
 //     antwoord afgebroken na 2 MB of 1 MB (V5). Adressen via checkUrl en resolvePublic, verbinding vastgezet op het
 //     gecontroleerde IP-adres, hooguit 3 doorverwijzingen, alleen dezelfde host of een subdomein (V3).
 //  3. Uitslag in één ondertekend verzoek naar rapportage; hier wordt niets bewaard (alleen in het geheugen).
@@ -68,7 +69,7 @@ export function ophalen(url, ip, { timeoutMs = 5000, maxBytes = 2 * 1024 * 1024,
 }
 
 /** GET met hooguit 3 doorverwijzingen; elke stap opnieuw gecontroleerd (V3). */
-export async function volgen(url, site, cfg, { maxBytes, deadline }) {
+export async function volgen(url, site, cfg, { maxBytes, deadline, teller = null }) {
   let huidig = url;
   for (let stap = 0; stap <= 3; stap++) {
     const host = new URL(huidig).hostname;
@@ -80,9 +81,10 @@ export async function volgen(url, site, cfg, { maxBytes, deadline }) {
     } catch (e) {
       return { status: 0, fout: e.code || 'geweigerd', body: Buffer.alloc(0), headers: {}, ms: 0 };
     }
-    const rest = deadline - Date.now();
-    if (rest <= 0) return { status: 0, fout: 'budget', body: Buffer.alloc(0), headers: {}, ms: 0 };
-    const r = await ophalen(huidig, ip, { timeoutMs: Math.min(cfg.timeoutMs, rest), maxBytes });
+    // 684, Review V1: een verzoek start alleen met de volle tijdslimiet (5 s); anders 'budget' (nooit een halve meting
+    // die als fout telt). Geldt voor homepage, stylesheets, inlogpagina en elke doorverwijzingsstap.
+    if (deadline - Date.now() < cfg.timeoutMs) { if (teller) teller.budget++; return { status: 0, fout: 'budget', body: Buffer.alloc(0), headers: {}, ms: 0 }; }
+    const r = await ophalen(huidig, ip, { timeoutMs: cfg.timeoutMs, maxBytes });
     if (r.status >= 300 && r.status < 400 && r.headers.location && stap < 3) {
       try { huidig = new URL(r.headers.location, huidig).toString(); } catch { return r; }
       continue;
@@ -113,26 +115,50 @@ export function stylesheets(html, paginaUrl, site) {
 
 const geblokkeerd = (r) => r.status === 403 || r.status === 429 || /cf-chl|captcha|sgcaptcha|challenge-platform/i.test(r.body.subarray(0, 20000).toString('latin1'));
 
+/**
+ * Stylesheets en inlogpagina van één site, in een volgorde die de inlogpagina eerlijk de volle tijd geeft (684, Review V2).
+ * geheugen.loginEerst (alleen in het geheugen van de meetserver, nooit naar rapportage; BW2): sites waarvan de
+ * inlogcontrole de vorige ronde door budget werd overgeslagen of daarna een fout gaf. Die krijgen de inlogpagina direct
+ * na de homepage, vóór de stylesheets. Zo krijgt de inlogpagina binnen elke twee rondes minstens één keer de volle 5 s,
+ * en een inlogpagina die blijft falen geeft twee rondes achter elkaar 'fout' (nodig voor het alarm).
+ */
+export async function onderdelen(site, basis, h, cfg, deadline, geheugen = null) {
+  const teller = geheugen;
+  const login = () => volgen(`${basis}/wp-login.php`, site, cfg, { maxBytes: 512 * 1024, deadline, teller });
+  const eerst = !!(geheugen && geheugen.loginEerst.has(site));
+  let l = eerst ? await login() : null;
+  let opmaak = null;
+  for (const css of stylesheets(h.body.toString('utf8'), h.url, site)) {
+    const r = await volgen(css, site, cfg, { maxBytes: 1024 * 1024, deadline, teller });
+    if (r.fout === 'budget') break; // een stylesheet zonder budget zet opmaak nooit op false (V1)
+    opmaak = r.status === 200;
+    if (!opmaak) break;
+  }
+  if (!eerst && opmaak !== false) l = await login();
+  if (!l) return { opmaak, l: { status: 0, fout: 'budget' } }; // opmaak_weg: inlogpagina niet gemeten, geheugen ongewijzigd
+  if (geheugen) {
+    const loginFout = l.fout !== 'budget' && (l.status >= 500 || (l.status === 0 && l.fout !== 'ander_domein'));
+    if (l.fout === 'budget' || (eerst && loginFout)) geheugen.loginEerst.add(site); else geheugen.loginEerst.delete(site);
+  }
+  return { opmaak, l };
+}
+
+/** Geheugen van de bewaking tussen rondes (684): welke sites de inlogpagina eerst krijgen, en een teller voor de log (C6). */
+export const nieuwGeheugen = () => ({ loginEerst: new Set(), budget: 0 });
+
 /** Meet één site. Geeft alleen site, tijd, statuscode, laadtijd, opmaak ja/nee en uitkomst (Juridisch BW2). */
-export async function meetSite(site, cfg) {
+export async function meetSite(site, cfg, geheugen = null) {
   const deadline = Date.now() + cfg.siteBudgetMs;
   const tijd = Math.floor(Date.now() / 1000);
   const basis = `${cfg.allowHttp && cfg.schemaVoorTest ? cfg.schemaVoorTest : 'https'}://${site}`;
-  const h = await volgen(`${basis}/`, site, cfg, { maxBytes: 2 * 1024 * 1024, deadline });
+  const h = await volgen(`${basis}/`, site, cfg, { maxBytes: 2 * 1024 * 1024, deadline, teller: geheugen });
   const uit = (uitkomst, opmaak = null) => ({ site, tijd, code: h.status || 0, ms: h.ms || 0, opmaak, uitkomst });
   if (h.fout === 'budget') return uit('niet_gemeten');
   if (h.status && geblokkeerd(h)) return uit('geblokkeerd');
   if (!h.status || h.status >= 400) return uit('fout');
-  let opmaak = null;
-  for (const css of stylesheets(h.body.toString('utf8'), h.url, site)) {
-    const r = await volgen(css, site, cfg, { maxBytes: 1024 * 1024, deadline });
-    if (r.fout === 'budget') break;
-    opmaak = r.status === 200;
-    if (!opmaak) break;
-  }
+  const { opmaak, l } = await onderdelen(site, basis, h, cfg, deadline, geheugen);
   if (opmaak === false) return uit('opmaak_weg', false);
   // Inlogpagina: verborgen inlogadressen geven 404/403; alleen een serverfout of geen antwoord telt (dossier 3.1.1.5).
-  const l = await volgen(`${basis}/wp-login.php`, site, cfg, { maxBytes: 512 * 1024, deadline });
   if (l.fout !== 'budget' && (l.status >= 500 || (l.status === 0 && l.fout !== 'ander_domein'))) return uit('fout', opmaak);
   return uit(h.ms > TRAAG_MS ? 'traag' : 'ok', opmaak);
 }
@@ -203,7 +229,7 @@ export function smtpMail({ host, port = 587, van, aan, onderwerp, tekst, timeout
  * van rapportage), timeoutMs, siteBudgetMs, rondeBudgetMs, tegelijk, allowPrivate, allowHttp, mailer (functie of null).
  */
 export function createBewaking(cfg, log = () => {}) {
-  const st = { lijst: null, lijstTijd: 0, bezig: false, laatsteRonde: null, eigen: new Map() };
+  const st = { lijst: null, lijstTijd: 0, bezig: false, laatsteRonde: null, eigen: new Map(), geheugen: nieuwGeheugen() };
 
   const lijstOphalen = async () => {
     const body = Buffer.alloc(0);
@@ -261,12 +287,15 @@ export function createBewaking(cfg, log = () => {}) {
       }
       if (!st.lijst || !st.lijst.length) return null;
       const deadline = t0 + cfg.rondeBudgetMs;
-      const uitslagen = await metGrens(st.lijst, cfg.tegelijk, deadline, (site) => meetSite(site, cfg).catch(() => ({ site, tijd: Math.floor(Date.now() / 1000), code: 0, ms: 0, opmaak: null, uitkomst: 'fout' })));
+      st.geheugen.budget = 0;
+      const inLijst = new Set(st.lijst);
+      for (const s of st.geheugen.loginEerst) if (!inLijst.has(s)) st.geheugen.loginEerst.delete(s);
+      const uitslagen = await metGrens(st.lijst, cfg.tegelijk, deadline, (site) => meetSite(site, cfg, st.geheugen).catch(() => ({ site, tijd: Math.floor(Date.now() / 1000), code: 0, ms: 0, opmaak: null, uitkomst: 'fout' })));
       const teTraag = uitslagen.some((u) => u.uitkomst === 'niet_gemeten');
       const r = { ronde: crypto.randomUUID(), tijd: Math.floor(t0 / 1000), duur_ms: Date.now() - t0, te_traag: teTraag, uitslagen };
       st.laatsteRonde = { tijd: r.tijd, sites: uitslagen.length, duur_ms: r.duur_ms, te_traag: teTraag };
       const ok = await uitslagSturen(r).catch(() => false);
-      log({ bewaking: 'ronde', sites: uitslagen.length, ms: r.duur_ms, te_traag: teTraag, gestuurd: ok });
+      log({ bewaking: 'ronde', sites: uitslagen.length, ms: r.duur_ms, te_traag: teTraag, gestuurd: ok, budget: st.geheugen.budget });
       return r;
     } finally {
       st.bezig = false;

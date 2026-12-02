@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
-import { hoortBij, stylesheets, meetSite, createBewaking, ophalen, volgen, nieuwGeheugen, VRAAG_PREFIX, LIJST_PREFIX, UITSLAG_PREFIX, UA } from '../src/bewaking.mjs';
+import { hoortBij, stylesheets, meetSite, createBewaking, ophalen, volgen, nieuwGeheugen, loginFout, onderdelen, VRAAG_PREFIX, LIJST_PREFIX, UITSLAG_PREFIX, UA } from '../src/bewaking.mjs';
 import { message, sign, verify, rawPublicKey, loadOrCreateServerKey } from '../src/keys.mjs';
 import { createServer } from '../src/server.mjs';
 
@@ -332,4 +332,27 @@ test('684 C6: de logregel per ronde noemt hoe vaak een controle budget gaf (alle
   const regel = logs.find((x) => x.bewaking === 'ronde');
   assert.ok(regel && Number.isInteger(regel.budget) && regel.budget >= 1);
   s.close();
+});
+
+test('684 V10 b: loginFout() is de enige regel voor "inlogpagina telt als fout"', () => {
+  assert.equal(loginFout({ status: 500 }), true);
+  assert.equal(loginFout({ status: 0, fout: 'tijdslimiet' }), true);
+  assert.equal(loginFout({ status: 0, fout: 'ander_domein' }), false);
+  assert.equal(loginFout({ status: 0, fout: 'budget' }), false);
+  assert.equal(loginFout({ status: 404 }), false);
+  assert.equal(loginFout({ status: 302 }), false);
+});
+
+test('684 V10 a: onderdelen() heeft hooguit 4 parameters', () => {
+  assert.ok(onderdelen.length <= 4);
+});
+
+test('684 B1: faalt de inlogpagina in de gewone volgorde, dan komt hij de volgende ronde eerst', async () => {
+  zet684({ home: 0.1 * S, loginStatus: 503 });
+  const g = nieuwGeheugen();
+  assert.equal((await meetSite(site684(), cfg684(), g)).uitkomst, 'fout');
+  assert.ok(g.loginEerst.has(site684()));
+  zet684({ home: 0.1 * S });
+  assert.equal((await meetSite(site684(), cfg684(), g)).uitkomst, 'ok');
+  assert.ok(!g.loginEerst.has(site684()), 'gezonde inlogpagina: weer uit het geheugen');
 });

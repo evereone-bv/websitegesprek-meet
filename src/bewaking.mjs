@@ -116,30 +116,49 @@ export function stylesheets(html, paginaUrl, site) {
 const geblokkeerd = (r) => r.status === 403 || r.status === 429 || /cf-chl|captcha|sgcaptcha|challenge-platform/i.test(r.body.subarray(0, 20000).toString('latin1'));
 
 /**
- * Stylesheets en inlogpagina van één site, in een volgorde die de inlogpagina eerlijk de volle tijd geeft (684, Review V2).
- * geheugen.loginEerst (alleen in het geheugen van de meetserver, nooit naar rapportage; BW2): sites waarvan de
- * inlogcontrole de vorige ronde door budget werd overgeslagen of daarna een fout gaf. Die krijgen de inlogpagina direct
- * na de homepage, vóór de stylesheets. Zo krijgt de inlogpagina binnen elke twee rondes minstens één keer de volle 5 s,
- * en een inlogpagina die blijft falen geeft twee rondes achter elkaar 'fout' (nodig voor het alarm).
+ * Telt de inlogpagina als fout? Verborgen inlogadressen geven 404/403; alleen een serverfout of geen antwoord telt
+ * (dossier 3.1.1.5). Eén plek voor deze regel, gebruikt door onthoud() en meetSite() (684, Review V10 b).
  */
-export async function onderdelen(site, basis, h, cfg, deadline, geheugen = null) {
-  const teller = geheugen;
-  const login = () => volgen(`${basis}/wp-login.php`, site, cfg, { maxBytes: 512 * 1024, deadline, teller });
-  const eerst = !!(geheugen && geheugen.loginEerst.has(site));
-  let l = eerst ? await login() : null;
+export const loginFout = (l) => l.fout !== 'budget' && (l.status >= 500 || (l.status === 0 && l.fout !== 'ander_domein'));
+
+/** Inlogpagina niet gemeten: geen budget meer, of de opmaak is al weg. */
+const GEEN_LOGIN = Object.freeze({ status: 0, fout: 'budget' });
+
+/** Eigen stylesheets: true (alle 200), false (één niet 200) of null (geen gemeten). 'budget' zet opmaak nooit op false (V1). */
+async function opmaakControle(m, h, teller) {
   let opmaak = null;
-  for (const css of stylesheets(h.body.toString('utf8'), h.url, site)) {
-    const r = await volgen(css, site, cfg, { maxBytes: 1024 * 1024, deadline, teller });
-    if (r.fout === 'budget') break; // een stylesheet zonder budget zet opmaak nooit op false (V1)
+  for (const css of stylesheets(h.body.toString('utf8'), h.url, m.site)) {
+    const r = await volgen(css, m.site, m.cfg, { maxBytes: 1024 * 1024, deadline: m.deadline, teller });
+    if (r.fout === 'budget') break;
     opmaak = r.status === 200;
     if (!opmaak) break;
   }
-  if (!eerst && opmaak !== false) l = await login();
-  if (!l) return { opmaak, l: { status: 0, fout: 'budget' } }; // opmaak_weg: inlogpagina niet gemeten, geheugen ongewijzigd
-  if (geheugen) {
-    const loginFout = l.fout !== 'budget' && (l.status >= 500 || (l.status === 0 && l.fout !== 'ander_domein'));
-    if (l.fout === 'budget' || (eerst && loginFout)) geheugen.loginEerst.add(site); else geheugen.loginEerst.delete(site);
-  }
+  return opmaak;
+}
+
+/**
+ * geheugen.loginEerst (alleen in het geheugen van de meetserver, nooit naar rapportage; BW2): sites waarvan de
+ * inlogcontrole deze ronde niet gemeten werd of faalde. Die krijgen de volgende ronde de inlogpagina direct na de
+ * homepage (684, Review V2; met B1 van de codecontrole: ook na een fout in de gewone volgorde).
+ */
+function onthoud(geheugen, site, l) {
+  if (!geheugen) return;
+  if (l.fout === 'budget' || loginFout(l)) geheugen.loginEerst.add(site);
+  else geheugen.loginEerst.delete(site);
+}
+
+/**
+ * Stylesheets en inlogpagina van één site, in een volgorde die de inlogpagina eerlijk de volle tijd geeft (684, V2).
+ * m = { site, basis, cfg, deadline }. Zo krijgt de inlogpagina binnen elke twee rondes minstens één keer de volle 5 s,
+ * en een inlogpagina die blijft falen geeft rondes achter elkaar 'fout' (nodig voor het alarm).
+ */
+export async function onderdelen(m, h, geheugen = null) {
+  const login = () => volgen(`${m.basis}/wp-login.php`, m.site, m.cfg, { maxBytes: 512 * 1024, deadline: m.deadline, teller: geheugen });
+  const eerst = geheugen ? geheugen.loginEerst.has(m.site) : false;
+  const vooraf = eerst ? await login() : null;
+  const opmaak = await opmaakControle(m, h, geheugen);
+  const l = vooraf || (opmaak === false ? GEEN_LOGIN : await login());
+  onthoud(geheugen, m.site, l);
   return { opmaak, l };
 }
 
@@ -156,10 +175,9 @@ export async function meetSite(site, cfg, geheugen = null) {
   if (h.fout === 'budget') return uit('niet_gemeten');
   if (h.status && geblokkeerd(h)) return uit('geblokkeerd');
   if (!h.status || h.status >= 400) return uit('fout');
-  const { opmaak, l } = await onderdelen(site, basis, h, cfg, deadline, geheugen);
+  const { opmaak, l } = await onderdelen({ site, basis, cfg, deadline }, h, geheugen);
   if (opmaak === false) return uit('opmaak_weg', false);
-  // Inlogpagina: verborgen inlogadressen geven 404/403; alleen een serverfout of geen antwoord telt (dossier 3.1.1.5).
-  if (l.fout !== 'budget' && (l.status >= 500 || (l.status === 0 && l.fout !== 'ander_domein'))) return uit('fout', opmaak);
+  if (loginFout(l)) return uit('fout', opmaak);
   return uit(h.ms > TRAAG_MS ? 'traag' : 'ok', opmaak);
 }
 

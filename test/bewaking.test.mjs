@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
-import { hoortBij, stylesheets, meetSite, createBewaking, ophalen, VRAAG_PREFIX, LIJST_PREFIX, UITSLAG_PREFIX, UA } from '../src/bewaking.mjs';
+import { hoortBij, stylesheets, meetSite, createBewaking, ophalen, volgen, nieuwGeheugen, loginFout, onderdelen, VRAAG_PREFIX, LIJST_PREFIX, UITSLAG_PREFIX, UA } from '../src/bewaking.mjs';
 import { message, sign, verify, rawPublicKey, loadOrCreateServerKey } from '../src/keys.mjs';
 import { createServer } from '../src/server.mjs';
 
@@ -240,4 +240,119 @@ test('506: eigen server twee keer achter elkaar weg: één alarmmail; weer berei
   assert.equal(mails.length, 2);
   assert.match(mails[1], /^🟢 Hersteld Websitegesprek/);
   eigen.close();
+});
+
+// ---------- 684: inlogpagina alleen als fout met de volle tijdslimiet (Review V1, V2, V3, V9 a) ----------
+// Tijden op schaal 1:5 met dezelfde verhouding als productie (5 s per verzoek, 15 s per site): 1 s in de voorwaarden
+// is hier 200 ms, dus tijdslimiet 1000 ms en sitebudget 3000 ms. Geen homepage boven 5 s (V3).
+const S = 200;
+const cfg684 = () => ({ allowPrivate: true, allowHttp: true, schemaVoorTest: 'http', timeoutMs: 5 * S, siteBudgetMs: 15 * S });
+const traag = { home: 0, css: 0, login: 0, loginStatus: 404, loginHangt: false, homeStatus: 200 };
+let s684;
+const site684 = () => `127.0.0.1:${poort(s684)}`;
+test.before(async () => {
+  s684 = await luister((req, res) => {
+    const wacht = (ms, fn) => setTimeout(fn, ms);
+    if (req.url === '/') {
+      return wacht(traag.home, () => {
+        res.writeHead(traag.homeStatus, { 'Content-Type': 'text/html' });
+        res.end(`<html><head><link rel="stylesheet" href="/a.css"><link rel="stylesheet" href="/b.css"><link rel="stylesheet" href="/c.css"></head><body>x</body></html>`);
+      });
+    }
+    if (/^\/[abc]\.css$/.test(req.url)) return wacht(traag.css, () => { res.writeHead(200, { 'Content-Type': 'text/css' }); res.end('p{}'); });
+    if (req.url === '/wp-login.php') {
+      if (traag.loginHangt) return; // antwoordt nooit
+      return wacht(traag.login, () => { res.writeHead(traag.loginStatus); res.end('login'); });
+    }
+    res.writeHead(404); res.end();
+  });
+});
+test.after(() => s684.close());
+const zet684 = (w) => Object.assign(traag, { home: 0, css: 0, login: 0, loginStatus: 404, loginHangt: false, homeStatus: 200 }, w);
+
+test('684 V1: homepage 4,5 s en drie stylesheets van 4,5 s geven geen opmaak_weg (een stylesheet met budget telt niet)', async () => {
+  zet684({ home: 4.5 * S, css: 4.5 * S });
+  const g = nieuwGeheugen();
+  const r = await meetSite(site684(), cfg684(), g);
+  assert.notEqual(r.uitkomst, 'opmaak_weg');
+  assert.equal(r.opmaak, true);
+  assert.ok(g.budget >= 1, 'budget geteld voor de log (C6)');
+});
+
+test('684 V1: volgen() start geen verzoek met minder dan de volle tijdslimiet over (ook geen doorverwijzingsstap)', async () => {
+  zet684({});
+  const r = await volgen(`http://${site684()}/a.css`, site684(), cfg684(), { maxBytes: 1024, deadline: Date.now() + 5 * S - 50 });
+  assert.equal(r.fout, 'budget');
+  const ok = await volgen(`http://${site684()}/a.css`, site684(), cfg684(), { maxBytes: 1024, deadline: Date.now() + 5 * S + 50 });
+  assert.equal(ok.status, 200);
+});
+
+test('684 V3 (a): homepage 2 s, drie stylesheets van 4 s, gezonde inlogpagina van 2,5 s: ok, ook in de volgende rondes', async () => {
+  zet684({ home: 2 * S, css: 4 * S, login: 2.5 * S });
+  const g = nieuwGeheugen();
+  for (let i = 0; i < 3; i++) assert.equal((await meetSite(site684(), cfg684(), g)).uitkomst, 'ok', `ronde ${i + 1}`);
+});
+
+test('684 V2 en V3 (b): homepage 2 s, drie stylesheets van 4 s, hangende inlogpagina: binnen twee rondes fout, daarna fout blijft', async () => {
+  zet684({ home: 2 * S, css: 4 * S, loginHangt: true });
+  const g = nieuwGeheugen();
+  const r1 = await meetSite(site684(), cfg684(), g);
+  const r2 = await meetSite(site684(), cfg684(), g);
+  assert.ok([r1.uitkomst, r2.uitkomst].includes('fout'), `rondes: ${r1.uitkomst}, ${r2.uitkomst}`);
+  const r3 = await meetSite(site684(), cfg684(), g);
+  assert.equal(r3.uitkomst, 'fout', 'een inlogpagina die blijft falen, geeft twee rondes achter elkaar fout (alarm mogelijk)');
+  assert.equal(r3.code, 200);
+});
+
+test('684 V2: het geheugen gaat nooit naar rapportage; uitslag blijft BW2', async () => {
+  zet684({ home: 2 * S, css: 4 * S, loginHangt: true });
+  const r = await meetSite(site684(), cfg684(), nieuwGeheugen());
+  assert.deepEqual(Object.keys(r).sort(), ['code', 'ms', 'opmaak', 'site', 'tijd', 'uitkomst']);
+});
+
+test('684 V3 (c): homepage 0,1 s en inlogpagina met code 500: fout', async () => {
+  zet684({ home: 0.1 * S, loginStatus: 500 });
+  assert.equal((await meetSite(site684(), cfg684(), nieuwGeheugen())).uitkomst, 'fout');
+});
+
+test('684 V3 (d): homepage 0,1 s en hangende inlogpagina: fout', async () => {
+  zet684({ home: 0.1 * S, loginHangt: true });
+  assert.equal((await meetSite(site684(), cfg684(), nieuwGeheugen())).uitkomst, 'fout');
+});
+
+test('684 C6: de logregel per ronde noemt hoe vaak een controle budget gaf (alleen een getal)', async () => {
+  zet684({ home: 4.5 * S, css: 4.5 * S });
+  const rap = crypto.generateKeyPairSync('ed25519');
+  const meet = crypto.generateKeyPairSync('ed25519');
+  const { s } = rapportageNabootsing({ sites: () => [site684()], sleutel: rap, meetPub: () => meet.publicKey });
+  await new Promise((ok) => s.listen(0, '127.0.0.1', ok));
+  const logs = [];
+  const b = createBewaking({ aan: true, rapportage: `http://127.0.0.1:${poort(s)}`, eigen: [], serverKey: { privateKey: meet.privateKey }, clientKeys: [rap.publicKey], ...cfg684(), rondeBudgetMs: 10000, tegelijk: 2 }, (x) => logs.push(x));
+  await b.ronde();
+  const regel = logs.find((x) => x.bewaking === 'ronde');
+  assert.ok(regel && Number.isInteger(regel.budget) && regel.budget >= 1);
+  s.close();
+});
+
+test('684 V10 b: loginFout() is de enige regel voor "inlogpagina telt als fout"', () => {
+  assert.equal(loginFout({ status: 500 }), true);
+  assert.equal(loginFout({ status: 0, fout: 'tijdslimiet' }), true);
+  assert.equal(loginFout({ status: 0, fout: 'ander_domein' }), false);
+  assert.equal(loginFout({ status: 0, fout: 'budget' }), false);
+  assert.equal(loginFout({ status: 404 }), false);
+  assert.equal(loginFout({ status: 302 }), false);
+});
+
+test('684 V10 a: onderdelen() heeft hooguit 4 parameters', () => {
+  assert.ok(onderdelen.length <= 4);
+});
+
+test('684 B1: faalt de inlogpagina in de gewone volgorde, dan komt hij de volgende ronde eerst', async () => {
+  zet684({ home: 0.1 * S, loginStatus: 503 });
+  const g = nieuwGeheugen();
+  assert.equal((await meetSite(site684(), cfg684(), g)).uitkomst, 'fout');
+  assert.ok(g.loginEerst.has(site684()));
+  zet684({ home: 0.1 * S });
+  assert.equal((await meetSite(site684(), cfg684(), g)).uitkomst, 'ok');
+  assert.ok(!g.loginEerst.has(site684()), 'gezonde inlogpagina: weer uit het geheugen');
 });
